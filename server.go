@@ -1,6 +1,7 @@
 package agentstore
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -600,9 +601,36 @@ func (h *handler) getVersionContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"version": v,
-		"content": string(data),
+		"version":        v,
+		"content":        string(data),
+		"content_base64": base64.StdEncoding.EncodeToString(data),
 	})
+}
+
+// seedFileContent is a tracked file's bytes as a runner sends them on drift.
+//
+// A JSON string holds only valid UTF-8: encoding/json writes each byte that is
+// not as U+FFFD, so a file that is not UTF-8 sent as "content" arrives damaged.
+// Every version-content answer therefore carries "content_base64" as well, and
+// a runner that knows it sends "content_base64" too. "content" stays for
+// runners built before 2026-11-30, which do not update until the bridge serves
+// a newer build.
+type seedFileContent struct {
+	Content       string  `json:"content"`
+	ContentBase64 *string `json:"content_base64,omitempty"`
+}
+
+// bytes returns the exact bytes: decoded from content_base64 when the runner
+// sent it, and from the lossy content string only when it did not.
+func (c seedFileContent) bytes() ([]byte, error) {
+	if c.ContentBase64 == nil {
+		return []byte(c.Content), nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(*c.ContentBase64)
+	if err != nil {
+		return nil, fmt.Errorf("content_base64 is not standard base64: %w", err)
+	}
+	return decoded, nil
 }
 
 // === Per-machine seed profiles ===
@@ -700,10 +728,14 @@ func (h *handler) postSeedDrift(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		MachineID     string `json:"machine_id"`
 		TrackedFileID int64  `json:"tracked_file_id"`
-		Content       string `json:"content"`
-		Note          string `json:"note,omitempty"`
+		seedFileContent
+		Note string `json:"note,omitempty"`
 	}
-	raw, _ := io.ReadAll(r.Body)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeErr(w, 400, "read body: "+err.Error())
+		return
+	}
 	if err := json.Unmarshal(raw, &body); err != nil {
 		writeErr(w, 400, "invalid json")
 		return
@@ -712,7 +744,12 @@ func (h *handler) postSeedDrift(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "machine_id and tracked_file_id required")
 		return
 	}
-	v, err := h.s.AppendVersion(body.TrackedFileID, []byte(body.Content), VersionSourceRunnerDrift, body.MachineID, body.Note)
+	content, err := body.bytes()
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	v, err := h.s.AppendVersion(body.TrackedFileID, content, VersionSourceRunnerDrift, body.MachineID, body.Note)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
